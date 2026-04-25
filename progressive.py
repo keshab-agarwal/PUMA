@@ -90,7 +90,7 @@ class PhasedMasking:
         * if a seq goes through all stages, we refill it with a new sequence from the train loader
     """
 
-    def __init__(self, train_loader: DataLoader, batch_size: int, mask_id: int, K: int, device: torch.device, L: int, mode: str = "standard", confidence_threshold: Optional[float] = None, eos_id: Optional[int] = None):
+    def __init__(self, train_loader: DataLoader, batch_size: int, mask_id: int, K: int, device: torch.device, L: int, mode: str = "standard", confidence_threshold: Optional[float] = None, eos_id: Optional[int] = None, initial_t_max: float = 1.0):
         self.train_loader = train_loader
         self.batch_size = batch_size
         self.mask_id = mask_id
@@ -109,6 +109,10 @@ class PhasedMasking:
         self.lower = torch.tensor([a for (a,b) in self.intervals] , device=device , dtype=torch.float)
         self.upper = torch.tensor([b for (a,b) in self.intervals] , device=device , dtype=torch.float)
 
+        # curriculum scaling: when < 1.0, _sample_ratio shrinks its output by this factor.
+        # Set BEFORE _initialize_pool so the very first pool respects the schedule.
+        self._current_t_max = float(initial_t_max)
+
         # state: variable used for training
         B = self.batch_size
         self.state = dict(
@@ -122,6 +126,10 @@ class PhasedMasking:
 
         self._reset_iter()
         self._initialize_pool() # very first training batch
+
+    def set_t_max(self, t_max: float):
+        """Set the curriculum upper-bound used by subsequent _sample_ratio calls."""
+        self._current_t_max = float(t_max)
 
     def _reset_iter(self):
         self._iter = iter(self.train_loader)
@@ -146,12 +154,14 @@ class PhasedMasking:
     def _sample_ratio(self, stages: torch.Tensor) -> torch.Tensor:
         """
         sample the ratio from the next interval
-        return: [n] float in [lo, hi)
+        return: [n] float in [lo, hi), curriculum-scaled so small t_max = easier (low mask frac)
         """
         lo = self.lower.index_select(0, stages)  # [n] float
         hi = self.upper.index_select(0, stages)  # [n] float
         ratio = lo + torch.rand_like(lo) * (hi - lo)   # [n] float in [lo, hi)
-        return ratio
+        # ratio is the UNMASKED fraction; scale the MASK fraction by t_max so small t_max = easy.
+        # t_max = 1.0 → bit-identical to pre-curriculum behavior.
+        return 1.0 - (1.0 - ratio) * self._current_t_max
 
     def _sample_target_unmasked(self, ratio: torch.Tensor, L_eff: torch.Tensor) -> torch.Tensor:
         """

@@ -20,6 +20,7 @@ from transformers import get_cosine_schedule_with_warmup
 from omegaconf import OmegaConf, DictConfig, ListConfig
 from model.ema import ExponentialMovingAverage, save_ema_snapshot, save_model_snapshot
 from progressive import PhasedMasking, mdm_loss_fn
+from curriculum import curriculum_t_max
 from eval.sudoku_eval import evaluate_ddp_sudoku
 from eval.gsm8k_eval import evaluate_ddp_gsm8k
 
@@ -71,7 +72,7 @@ def evaluate_ddp(model, cfg, device, rank: int, world_size: int, sampling):
         raise ValueError(f"Invalid dataset: {cfg.data.dataset}")
 
 # mdm loss implementation
-def mdm_loss(model, input_ids, mask_id: int, prompt_mask: Optional[torch.Tensor] = None, arm_init: bool = False):
+def mdm_loss(model, input_ids, mask_id: int, prompt_mask: Optional[torch.Tensor] = None, arm_init: bool = False, t_max: float = 1.0):
     # sample integer uniformly for each batch from [1,L]
     # prompt_mask (boolean mask): 1 for prompt
     if prompt_mask is None:
@@ -79,8 +80,15 @@ def mdm_loss(model, input_ids, mask_id: int, prompt_mask: Optional[torch.Tensor]
     device = input_ids.device
     B, L = input_ids.shape
     L_eff = L - prompt_mask.sum(dim=1 , keepdim=True)
-    # uniformly sample the number of positions to mask
-    num_mask = torch.floor(torch.rand(B, 1, device=device) * L_eff.clamp(min=1)).long() + 1
+    # uniformly sample the number of positions to mask.
+    # When t_max >= 1.0 (curriculum disabled / finished annealing) preserve the
+    # exact original distribution num_mask = floor(U * L_eff) + 1 ∈ [1, L_eff]
+    # to keep pre-curriculum configs bit-identical. When t_max < 1.0 use the
+    # shrunk form so the fully-masked boundary becomes unreachable (expected).
+    if t_max >= 1.0:
+        num_mask = torch.floor(torch.rand(B, 1, device=device) * L_eff.clamp(min=1)).long() + 1
+    else:
+        num_mask = torch.floor(torch.rand(B, 1, device=device) * L_eff.clamp(min=1) * t_max).long().clamp(min=1)
 
     # mask correspondent number of tokens for each batch, 0.0 for the prompt indices
     scores = torch.rand((B, L), device=device).masked_fill(prompt_mask, float('inf')).argsort(dim=1)
@@ -220,15 +228,16 @@ def main(cfg: DictConfig):
         print("Hey, we start training!")
         print(f"Training with {world_size} GPUs")
     
-    base_seed = 2026
+    base_seed = int(getattr(cfg.training, "seed", 2026))
     seed = base_seed + rank
     torch.manual_seed(seed)
     random.seed(seed)
     np.random.seed(seed)
     torch.cuda.manual_seed(seed)
 
-    # ckpt dir
-    ckpt_dir = f"ckpts/date={datetime.datetime.now().strftime('%Y-%m-%d-%H-%M')}"
+    # ckpt dir: keyed by wandb run name so concurrent runs don't collide
+    run_name = str(getattr(cfg.wandb, "name", "run"))
+    ckpt_dir = f"ckpts/{run_name}/date={datetime.datetime.now().strftime('%Y-%m-%d-%H-%M-%S')}"
     os.makedirs(ckpt_dir, exist_ok=True)
     if is_main:
         print(f"Checkpoints will be saved to: {ckpt_dir}")
@@ -308,13 +317,30 @@ def main(cfg: DictConfig):
             print("EMA is enabled with decay:", train_cfg.ema)
 
     strategy = train_cfg.strategy
+
+    # Curriculum config: default "none" keeps training bit-identical to pre-curriculum runs.
+    curriculum_cfg = getattr(train_cfg, "curriculum", None)
+    if curriculum_cfg is not None:
+        curr_schedule = getattr(curriculum_cfg, "schedule_type", "none")
+        curr_t_start = float(getattr(curriculum_cfg, "t_start", 0.2))
+        curr_anneal_fraction = float(getattr(curriculum_cfg, "anneal_fraction", 0.5))
+    else:
+        curr_schedule = "none"
+        curr_t_start = 0.2
+        curr_anneal_fraction = 0.5
+    if is_main and curr_schedule != "none":
+        print(
+            f"Curriculum: schedule_type={curr_schedule}, "
+            f"t_start={curr_t_start}, anneal_fraction={curr_anneal_fraction}"
+        )
+
     # k schedule for progressive unmasking. If None use fixed K. If "linear", linearly increase the unmasking steps from 1 to K over the training steps.
     # If a list of integers, use the list as the k_steps. If an integer, use constant interval increase.
     if strategy == "progressive":
         k_schedule = parse_k_schedule_increasing(getattr(train_cfg, "k_schedule", None))
         if len(k_schedule) == 0:
             k_schedule = [(train_cfg.K, 0)]
-        
+
         current_k = k_schedule[0][0]
 
         if is_main:
@@ -325,7 +351,7 @@ def main(cfg: DictConfig):
         # intialize the pool
         B = train_cfg.batch_size
         L = model_config.max_position
-        def make_pool(K):
+        def make_pool(K, initial_t_max: float = 1.0):
             B = train_cfg.batch_size
             L = model_config.max_position
             return PhasedMasking(
@@ -333,8 +359,11 @@ def main(cfg: DictConfig):
                 mode=train_cfg.mode,
                 confidence_threshold=train_cfg.confidence_threshold,
                 eos_id=train_cfg.eos_id,
+                initial_t_max=initial_t_max,
             )
-        pool = make_pool(current_k)
+        # Pool at step 0: t_max == curriculum_t_max(0, ...) == t_start if scheduled, else 1.0
+        initial_t_max = curriculum_t_max(0, num_training_steps, curr_schedule, curr_t_start, curr_anneal_fraction)
+        pool = make_pool(current_k, initial_t_max=initial_t_max)
         next_k_idx = 1
 
 
@@ -365,19 +394,29 @@ def main(cfg: DictConfig):
             pbar = iterable
 
         for itr in pbar:
+            # curriculum t_max for this step (1.0 when schedule_type == "none")
+            t_max = curriculum_t_max(
+                global_step, num_training_steps,
+                curr_schedule, curr_t_start, curr_anneal_fraction,
+            )
+
             # update current K if using k schedule
             if strategy == "progressive" and next_k_idx < len(k_schedule) and global_step == k_schedule[next_k_idx][1]:
                 current_k = k_schedule[next_k_idx][0]
                 if is_main:
                     print(f"[K-SWITCH] Step {global_step}: K={current_k}")
 
-                pool = make_pool(current_k)
+                # Pass current t_max so the rebuilt pool respects the curriculum
+                # (avoids a one-batch blip to t_max=1.0 at every K-switch).
+                pool = make_pool(current_k, initial_t_max=t_max)
                 pool.reset_loader_iter()
                 next_k_idx += 1
 
             # to enable flashattention, we do the autocast
             with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled = torch.cuda.is_available()):
                 if strategy == "progressive":
+                    # Thread curriculum t_max into the pool for this step's advance + any refill.
+                    pool.set_t_max(t_max)
                     xt = pool.current_batch()
                     logits = model(xt)
                     log_probs = F.log_softmax(logits, dim=-1)
@@ -386,7 +425,7 @@ def main(cfg: DictConfig):
                     batch = itr
                     input_ids = batch["labels"].to(device)
                     prompt_mask = batch["prompt_mask"].to(device) if "prompt_mask" in batch else None
-                    loss = mdm_loss(model, input_ids, mask_id, prompt_mask = prompt_mask, arm_init=model_config.predict_next_token)
+                    loss = mdm_loss(model, input_ids, mask_id, prompt_mask = prompt_mask, arm_init=model_config.predict_next_token, t_max=t_max)
                 elif strategy == "arm":
                     batch = itr
                     input_ids = batch["labels"].to(device)
@@ -420,6 +459,9 @@ def main(cfg: DictConfig):
 
                         gn = grad_norm(model.parameters())
                         wandb.log({"grad_norm": gn}, step=global_step)
+
+                        if curr_schedule != "none":
+                            wandb.log({"curriculum/t_max": t_max}, step=global_step)
 
                         if strategy == "progressive":
                             wandb.log({"current_k": current_k}, step=global_step)

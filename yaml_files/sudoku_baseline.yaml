@@ -23,6 +23,10 @@ training:
   save_steps: 10000
   ema: 0.9999
   eos_id: null
+  curriculum:
+    schedule_type: "none"    # one of: none, linear, cosine
+    t_start: 0.2
+    anneal_fraction: 0.5
 
 validation:
   val_dir: "data/sudoku_new"
